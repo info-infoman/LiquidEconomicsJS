@@ -1,2 +1,2 @@
-# LiquidEconomycsJS
-Liquid Economycs in JS code base
+# LiquidEconomicsJS
+Liquid Economics in JS code base
