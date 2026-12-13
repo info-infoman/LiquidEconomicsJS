@@ -369,7 +369,11 @@
                 setSettings(msg.data);
             }else if(msg.type === "NETSTAT"){
                 buildCharts(msg.data);
+            }else if(msg.type === "RECIPIENT_QR_READY"){
+                recipientQR.value = msg.data.value.recipientQR;
+                generateQrCode();
             }
+            
         });
             
         provideBtn.addEventListener('click', function(event) {
@@ -378,8 +382,7 @@
         });
 
         acceptBtn.addEventListener('click', function(event) {
-            stopScaner();
-            generateQrCode();
+            startScaner();
         });
 
         fileinput.addEventListener('change', e => {

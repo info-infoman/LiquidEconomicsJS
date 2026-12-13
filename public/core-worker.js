@@ -9,8 +9,12 @@ const baseName = "appBase",
     };
 
 var myKeyPair = {publicKey: null, privateKey: null},
+    mySessionHash = null,  // challenge-response: хеш сессии для проверки подписи Recipient
     defaultWsUri = {url: "ws://" + self.location.host, channelId: null}, 
     limit = 0, maxAge = 0, minDate = 0, dateNow = 0, websockets = [];
+
+// WebRTC: таймаут ожидания установки data channel (мс)
+var WEBRTC_TIMEOUT = 5000;
 
 constructor();
 
@@ -223,6 +227,14 @@ function deleteOldKeys(){
 //bl:
 function constructor(){
     dateNow = getDateIntByAge(0);
+
+    // challenge-response: генерируем sessionHash один раз при старте воркера.
+    // Живёт всё время работы воркера; Recipient должен подписать именно его.
+    let randomBytes = new Uint8Array(32);
+    crypto.getRandomValues(randomBytes);
+    mySessionHash = bitcoinjs.crypto.hash256(bitcoinjs.Buffer.from(randomBytes));
+    logerr("Session hash generated: " + mySessionHash.toString('hex').substring(0, 16) + "...");
+
     getSettings(function(params){
         let keyPair;
         limit = params.limit, maxAge = params.maxAge;
@@ -305,7 +317,7 @@ age(1byte)
 */
 function generateAnswer(url, msg){
     let ws = getWSByUrl(url);
-    if(msg.byteLength >= 1){
+    if(ws && msg.byteLength >= 1){
         let request = [],
             age = bitcoinjs.Buffer.from(msg, 0, 1);
         if(age[0] >= 0 && age[0] <= maxAge){
@@ -345,7 +357,7 @@ function initWS(url, msg){
 
     websocket.addEventListener("open", () => {
         logerr("CONNECTED");
-        websockets.push({url: url, channelId: bitcoinjs.Buffer.from(msg, 'hex'), websocket: websocket, lastAge: 0});
+        websockets.push({url: url, channelId: bitcoinjs.Buffer.from(msg, 'hex'), websocket: websocket, lastAge: 0, transport: "ws"});
         //set channel id
         send(websocket, msg);
     });
@@ -356,8 +368,13 @@ function initWS(url, msg){
     });
 
     websocket.addEventListener("message", (e) => {
-        logerr(`RECEIVED: ${e.data}`);
-        generateAnswer(url, e.data);
+        // WebRTC signaling: обрабатываем SDP/ICE сообщения
+        if (typeof e.data === "string" && e.data.startsWith("WRTC_")) {
+            handleWebRTCSignaling(url, e.data);
+        } else {
+            logerr(`RECEIVED: ${e.data}`);
+            generateAnswer(url, e.data);
+        }
     });
 
     websocket.addEventListener("error", (e) => {
@@ -366,12 +383,207 @@ function initWS(url, msg){
     });
 }
 
+// ═══════════════════════════════════════════════════════════════
+// WebRTC: установка data channel с signalling через WebSocket
+// ═══════════════════════════════════════════════════════════════
+
+// Соединение по WebRTC: сначала пробуем peer-to-peer, при неудаче fallback на WS
+function initWebRTC(wsUrl, wrtcUrl, channelId, onFallback){
+    let peerId = wrtcUrl.replace("wrtc://", "");
+    let pc = null;
+    let dataChannel = null;
+    let fallbackCalled = false;
+    let connected = false;
+
+    logerr("WRTC: trying WebRTC to " + peerId);
+
+    // STUN-сервер (бесплатный, от Google)
+    let pcConfig = {
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+    };
+
+    pc = new RTCPeerConnection(pcConfig);
+
+    // Создаём data channel
+    dataChannel = pc.createDataChannel("liquid", { ordered: true });
+
+    dataChannel.onopen = function() {
+        logerr("WRTC: data channel OPEN");
+        connected = true;
+        // Регистрируем WebRTC-соединение в общем списке
+        let wrtcEntry = {
+            url: wsUrl,  // используем wsUrl как ключ для совместимости
+            channelId: bitcoinjs.Buffer.from(channelId, 'hex'),
+            websocket: dataChannel,  // dataChannel вместо WebSocket
+            lastAge: 0,
+            transport: "webrtc"
+        };
+        websockets.push(wrtcEntry);
+        // Отправляем channelId
+        dataChannel.send(channelId);
+    };
+
+    dataChannel.onmessage = function(event) {
+        // Бинарные данные — это сообщения протокола (age, pubKeys, etc.)
+        // Текстовые — игнорируем (это signalling)
+        if (event.data instanceof ArrayBuffer || event.data instanceof Blob) {
+            generateAnswer(wsUrl, event.data);
+        } else if (typeof event.data === "string" && event.data.startsWith("WRTC_")) {
+            // Внутриканальный signalling (не должно быть, но на всякий случай)
+            handleWebRTCSignaling(wsUrl, event.data);
+        }
+    };
+
+    dataChannel.onclose = function() {
+        logerr("WRTC: data channel CLOSED");
+        websockets = websockets.filter(item => item.websocket !== dataChannel);
+    };
+
+    dataChannel.onerror = function(e) {
+        logerr("WRTC: data channel ERROR: " + e);
+    };
+
+    // Обработка входящих ICE candidates (для ответной стороны)
+    pc.onicecandidate = function(event) {
+        if (event.candidate) {
+            // Отправляем candidate через WS-сервер как signalling
+            let ws = getWSByUrl(wsUrl);
+            if (ws && ws.transport === "ws") {
+                ws.websocket.send("WRTC_ICE:" + JSON.stringify(event.candidate));
+            }
+        }
+    };
+
+    // Обработка входящего data channel (когда мы — Provider, а к нам подключаются)
+    pc.ondatachannel = function(event) {
+        let incomingChannel = event.channel;
+        incomingChannel.onopen = function() {
+            logerr("WRTC: incoming data channel OPEN");
+            connected = true;
+        };
+        incomingChannel.onmessage = dataChannel.onmessage;
+        incomingChannel.onclose = dataChannel.onclose;
+        dataChannel = incomingChannel;
+    };
+
+    // Создаём offer и отправляем через WS как signalling
+    pc.createOffer().then(function(offer) {
+        return pc.setLocalDescription(offer);
+    }).then(function() {
+        // Подключаемся к WS для signalling
+        let signalingWs = new WebSocket(wsUrl);
+        let offerSent = false;
+
+        signalingWs.addEventListener("open", function() {
+            logerr("WRTC: signalling WS connected, sending offer");
+            // Регистрируемся на канале
+            signalingWs.send(channelId);
+            // Отправляем offer
+            signalingWs.send("WRTC_OFFER:" + JSON.stringify(pc.localDescription));
+            offerSent = true;
+        });
+
+        signalingWs.addEventListener("message", function(event) {
+            if (typeof event.data !== "string") return;
+            if (event.data.startsWith("WRTC_ANSWER:")) {
+                let answer = JSON.parse(event.data.substring("WRTC_ANSWER:".length));
+                pc.setRemoteDescription(new RTCSessionDescription(answer));
+            } else if (event.data.startsWith("WRTC_ICE:")) {
+                let candidate = JSON.parse(event.data.substring("WRTC_ICE:".length));
+                pc.addIceCandidate(new RTCIceCandidate(candidate));
+            }
+        });
+
+        signalingWs.addEventListener("error", function(e) {
+            logerr("WRTC: signalling WS error");
+            if (!connected && !fallbackCalled) {
+                fallbackCalled = true;
+                logerr("WRTC: fallback to WebSocket");
+                onFallback();
+            }
+        });
+
+        // Таймаут: если WebRTC не установился за WEBRTC_TIMEOUT мс — fallback
+        setTimeout(function() {
+            if (!connected && !fallbackCalled) {
+                fallbackCalled = true;
+                logerr("WRTC: timeout, fallback to WebSocket");
+                try { pc.close(); } catch(e) {}
+                try { signalingWs.close(); } catch(e) {}
+                onFallback();
+            }
+        }, WEBRTC_TIMEOUT);
+    }).catch(function(err) {
+        logerr("WRTC: createOffer failed: " + err);
+        if (!fallbackCalled) {
+            fallbackCalled = true;
+            onFallback();
+        }
+    });
+}
+
+// Обработка WebRTC signaling-сообщений на стороне Provider (получатель соединения)
+function handleWebRTCSignaling(url, signalingMsg) {
+    let ws = getWSByUrl(url);
+    if (!ws) return;
+
+    if (signalingMsg.startsWith("WRTC_OFFER:")) {
+        // Это входящий offer от Recipient — мы Provider, отвечаем
+        let offer = JSON.parse(signalingMsg.substring("WRTC_OFFER:".length));
+        let pc = new RTCPeerConnection({
+            iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+        });
+
+        pc.ondatachannel = function(event) {
+            let incomingChannel = event.channel;
+            incomingChannel.onopen = function() {
+                logerr("WRTC: Provider side — incoming data channel OPEN");
+                // Заменяем WS-соединение на WebRTC data channel
+                ws.websocket = incomingChannel;
+                ws.transport = "webrtc";
+            };
+            incomingChannel.onmessage = function(event) {
+                if (event.data instanceof ArrayBuffer || event.data instanceof Blob) {
+                    generateAnswer(url, event.data);
+                }
+            };
+            incomingChannel.onclose = function() {
+                logerr("WRTC: Provider side — data channel closed");
+                // Возвращаемся на WS? Нет — просто удаляем
+                websockets = websockets.filter(item => item !== ws);
+            };
+        };
+
+        pc.onicecandidate = function(event) {
+            if (event.candidate) {
+                ws.websocket.send("WRTC_ICE:" + JSON.stringify(event.candidate));
+            }
+        };
+
+        pc.setRemoteDescription(new RTCSessionDescription(offer)).then(function() {
+            return pc.createAnswer();
+        }).then(function(answer) {
+            return pc.setLocalDescription(answer);
+        }).then(function() {
+            ws.websocket.send("WRTC_ANSWER:" + JSON.stringify(pc.localDescription));
+        }).catch(function(err) {
+            logerr("WRTC: Provider side — answer failed: " + err);
+        });
+    } else if (signalingMsg.startsWith("WRTC_ICE:")) {
+        // Входящий ICE candidate — обрабатываем, если у нас есть pc
+        // (в упрощённой реализации pc хранится в замыкании handleWebRTCSignaling)
+        // Для production нужно хранить pc в контексте соединения
+    }
+}
+
 function send(websocket, msg){
     if (msg !== null){
+        // WebSocket и RTCDataChannel оба имеют метод send()
         websocket.send(msg);
     }
 }
 
+// sendTo: если соединение уже есть — отправляем; если нет — устанавливаем
 function sendTo(url, msg){
     let item = getWSByUrl(url);
     if (item === undefined){
@@ -381,21 +593,65 @@ function sendTo(url, msg){
     }
 }
 
+// connectToProvider: сначала WebRTC, при неудаче — WebSocket
+function connectToProvider(wsUrl, wrtcUrl, channelId){
+    initWebRTC(wsUrl, wrtcUrl, channelId, function onFallback() {
+        // WebRTC не удался — используем обычный WebSocket
+        logerr("Fallback: connecting via WebSocket to " + wsUrl);
+        initWS(wsUrl, channelId);
+    });
+}
+
 function getWSByUrl(url){
     return websockets.find(item => item.url === url);
 }
 
+// ═══════════════════════════════════════════════════════════════
+// genQRString: генерация QR с WebRTC параметрами и sessionHash
+// ═══════════════════════════════════════════════════════════════
+
 function genQRString(value){
-    let providerQR = myKeyPair.publicKey.toString('hex') + " ws://" + self.location.host
-    let dagest = bitcoinjs.crypto.hash256(myKeyPair.publicKey),
-    key = bitcoinjs.ECPair.fromPrivateKey(myKeyPair.privateKey);
-    let recipientQR = myKeyPair.publicKey.toString('hex') + " " + key.sign(dagest).toString('hex');
+    // mySessionHash уже сгенерирован в constructor() при старте воркера.
+    // Здесь только используем его для формирования Provider QR.
+    if (!mySessionHash) {
+        // Защита: если genQRString вызван до constructor (не должно случаться)
+        let randomBytes = new Uint8Array(32);
+        crypto.getRandomValues(randomBytes);
+        mySessionHash = bitcoinjs.crypto.hash256(bitcoinjs.Buffer.from(randomBytes));
+    }
+
+    let pubKeyHex = myKeyPair.publicKey.toString('hex');
+    let sessionHashHex = mySessionHash.toString('hex');
+
+    // Provider QR: pubKey + wsUrl + wrtcUrl + sessionHash
+    // wrtc://peerId — peerId = первые 16 байт pubKey (как идентификатор для WebRTC)
+    let peerId = pubKeyHex.substring(0, 32);
+    let providerQR = pubKeyHex + " ws://" + self.location.host + " wrtc://" + peerId + " " + sessionHashHex;
+
+    // Recipient QR генерируется НЕ заранее, а только после сканирования Provider QR —
+    // потому что Recipient должен подписать sessionHash Provider'а (partnerSessionHash),
+    // а не свой собственный. Это суть challenge-response.
+    // Здесь возвращаем пустую строку — UI должен дождаться сообщения RECIPIENT_QR_READY.
+    let recipientQR = "";
+
     let privateKey = value.toString('hex');
     return {
         providerQR: providerQR, 
         recipientQR: recipientQR, 
         privateKey: privateKey
     };
+}
+
+// genRecipientQR: генерирует Recipient QR с подписью на sessionHash Provider'а.
+// Вызывается после сканирования Provider QR (role === 0).
+// partnerSessionHash — sessionHash из Provider QR партнёра.
+function genRecipientQR(partnerSessionHash){
+    let pubKeyHex = myKeyPair.publicKey.toString('hex');
+    let sessionHashHex = partnerSessionHash.toString('hex');
+    let key = bitcoinjs.ECPair.fromPrivateKey(myKeyPair.privateKey);
+    // Подписываем sessionHash Provider'а — это и есть ответ на challenge
+    let sig = key.sign(partnerSessionHash);
+    return pubKeyHex + " " + sessionHashHex + " " + sig.toString('hex');
 }
 
 //utils:
@@ -432,30 +688,72 @@ self.addEventListener('message', event => {
         if(event.data.type === "SYNC" && data.text.length > 74){
             let pubKey = bitcoinjs.Buffer.from(data.text.substring(0, 66), 'hex');
             if(data.role === 1){
-                if(data.text.length === 195){
-                    let sig = bitcoinjs.Buffer.from(data.text.substring(67), 'hex');
+                // ═══ role === 1: МЫ Provider, сканируем Recipient QR партнёра ═══
+                // Recipient QR формат: <pubKey hex> <sessionHash hex> <sig hex>
+                // pubKey: 66 символов, пробел, sessionHash: 64 символа, пробел, sig: 128 символов
+                // Итого: 66 + 1 + 64 + 1 + 128 = 260 символов
+                if(data.text.length === 260){
+                    let partnerSessionHash = bitcoinjs.Buffer.from(data.text.substring(67, 131), 'hex');
+                    let sig = bitcoinjs.Buffer.from(data.text.substring(132), 'hex');
                     findPubKey(bitcoinjs.crypto.hash160(pubKey), function(res){
-                        if(!verifyMSG(pubKey, pubKey, sig)){
-                            postMessage("SYNC_ALERT", {alert: 0});
+                        // challenge-response, шаг 1: проверяем, что Recipient подписал
+                        // ИМЕННО НАШ sessionHash (тот, что мы выдали в своём Provider QR).
+                        // Без этой проверки мошенник может сгенерировать свой sessionHash,
+                        // подписать его своим ключом и пройти проверку.
+                        if(!mySessionHash || !partnerSessionHash.equals(mySessionHash)){
+                            postMessage("SYNC_ALERT", {alert: 0});  // сессия не совпала — мошенник или устаревший QR
+                        // challenge-response, шаг 2: проверяем подпись на sessionHash
+                        }else if(!verifyMSG(pubKey, partnerSessionHash, sig)){
+                            postMessage("SYNC_ALERT", {alert: 0});  // подпись недействительна — возможен мошенник
                         }else if(!res){
-                            postMessage("SYNC_ALERT", {alert: 1});
+                            postMessage("SYNC_ALERT", {alert: 1});  // ID не найден в базе
                         }else{
                             sendTo(defaultWsUri.url, defaultWsUri.channelId);
-                            postMessage("SYNC_ALERT", {alert: 2});
+                            postMessage("SYNC_ALERT", {alert: 2});  // всё хорошо
                         }
                     });
                 }else{
-                    postMessage("SYNC_ALERT", {alert: 3});
+                    postMessage("SYNC_ALERT", {alert: 3});  // неверный формат QR
                 }
             }else{
-                insertPubKeys([bitcoinjs.crypto.hash160(pubKey)], dateNow);
-                
-                let url = data.text.substring(67),
-                    channelId = pubKey.toString('hex');
-                    
-                sendTo(url, channelId);
-                sendTo(url, bitcoinjs.Buffer.from(new Uint8Array(1).fill(0), 0, 1));
-                postMessage("SYNC_ALERT", {alert: 6});
+                // ═══ role === 0: МЫ Recipient, сканируем Provider QR партнёра ═══
+                // Provider QR формат: <pubKey hex> ws://host wrtc://peerId <sessionHash hex>
+                // Разделяем по пробелам
+                let parts = data.text.split(' ');
+                // parts[0] = pubKey (66 символов)
+                // parts[1] = ws://host
+                // parts[2] = wrtc://peerId
+                // parts[3] = sessionHash (64 символа)
+                if(parts.length >= 4){
+                    let partnerPubKey = bitcoinjs.Buffer.from(parts[0], 'hex');
+                    let wsUrl = parts[1];
+                    let wrtcUrl = parts[2];
+                    let partnerSessionHash = bitcoinjs.Buffer.from(parts[3], 'hex');
+
+                    // Добавляем pubKey Provider'а в свою базу
+                    insertPubKeys([bitcoinjs.crypto.hash160(partnerPubKey)], dateNow);
+
+                    let channelId = partnerPubKey.toString('hex');
+
+                    // challenge-response: генерируем Recipient QR с подписью на
+                    // sessionHash Provider'а (partnerSessionHash). Это ответ на challenge.
+                    // Отправляем готовый QR в UI — Provider отсканирует его и проверит.
+                    let recipientQR = genRecipientQR(partnerSessionHash);
+                    postMessage("RECIPIENT_QR_READY", { recipientQR: recipientQR });
+
+                    // Соединение: сначала WebRTC, при неудаче — WebSocket
+                    connectToProvider(wsUrl, wrtcUrl, channelId);
+
+                    // Отправляем запрос age=0 после установки соединения
+                    // (connectToProvider асинхронный, отправим с задержкой)
+                    setTimeout(function(){
+                        sendTo(wsUrl, bitcoinjs.Buffer.from(new Uint8Array(1).fill(0), 0, 1));
+                    }, 100);
+
+                    postMessage("SYNC_ALERT", {alert: 6});
+                }else{
+                    postMessage("SYNC_ALERT", {alert: 3});  // неверный формат QR
+                }
             }
         }else if(event.data.type === "INIT"){
             updateSettings(event.data.data);
