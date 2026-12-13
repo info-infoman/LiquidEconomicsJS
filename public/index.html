@@ -370,7 +370,7 @@
             }else if(msg.type === "NETSTAT"){
                 buildCharts(msg.data);
             }else if(msg.type === "RECIPIENT_QR_READY"){
-                recipientQR.value = msg.data.value.recipientQR;
+                recipientQR.value = msg.data.recipientQR;
                 generateQrCode();
             }
             
