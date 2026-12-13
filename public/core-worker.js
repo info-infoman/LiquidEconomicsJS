@@ -357,7 +357,8 @@ function initWS(url, msg, onConnected){
 
     websocket.addEventListener("open", () => {
         logerr("CONNECTED");
-        websockets.push({url: url, channelId: bitcoinjs.Buffer.from(msg, 'hex'), websocket: websocket, lastAge: 0, transport: "ws"});
+        let wsEntry = {url: url, channelId: bitcoinjs.Buffer.from(msg, 'hex'), websocket: websocket, lastAge: 0, transport: "ws"};
+        websockets.push(wsEntry);
         //set channel id
         send(websocket, msg);
 
