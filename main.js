@@ -14,26 +14,70 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // WebSocket connection handling
 wss.on('connection', function connection(ws, req) {
-	ws.on('message', function message(data, isBinary) {
-		if (isBinary){
-			console.log('isBinary');
-			wss.clients.forEach(function each(client) {
-				if (client !== ws && client.readyState === WebSocket.OPEN && client.channelId === ws.channelId) {
-				client.send(data, { binary: true });
-				}
-			});
-		}else{
-			ws.channelId = data;
-			console.log(`Client entered in channel ${data}`);
-		}
-	});
+  ws.on('message', function message(data, isBinary) {
+    if (isBinary) {
+      // Binary: forward to channel members (age/pubKeys/sig protocol messages)
+      wss.clients.forEach(function each(client) {
+        if (client !== ws && client.readyState === WebSocket.OPEN && client.channelId === ws.channelId) {
+          client.send(data, { binary: true });
+        }
+      });
+    } else {
+      // Text message
+      let text = data.toString();
 
-	ws.on('close', function close() {
-		console.log('disconnected');
-	});
+      // WebRTC signaling: forward to channel members (WRTC_OFFER, WRTC_ANSWER, WRTC_ICE)
+      if (text.startsWith("WRTC_")) {
+        wss.clients.forEach(function each(client) {
+          if (client !== ws && client.readyState === WebSocket.OPEN && client.channelId === ws.channelId) {
+            client.send(text);
+          }
+        });
+        return;
+      }
+
+      // Channel setup + auth message
+      if (!ws.channelId) {
+        // First text message from this client
+        let spaceIdx = text.indexOf(' ');
+        if (spaceIdx > 0) {
+          // Auth message format: "providerPubKey recipientPubKey sign(sessionHash)"
+          // First part = channelId (Provider's pubKey) — for routing
+          // Rest = auth payload to forward to Provider
+          ws.channelId = text.substring(0, spaceIdx);
+          let authPayload = text.substring(spaceIdx + 1);
+          console.log(`Client entered channel ${ws.channelId} with auth`);
+
+          // Forward auth payload to Provider on the same channel
+          // authPayload = "recipientPubKey sign(sessionHash)" (195 chars)
+          wss.clients.forEach(function each(client) {
+            if (client !== ws && client.readyState === WebSocket.OPEN && client.channelId === ws.channelId) {
+              client.send(authPayload);
+            }
+          });
+        } else {
+          // Simple channelId (Provider self-connect): "providerPubKey"
+          ws.channelId = text;
+          console.log(`Client entered channel ${text}`);
+        }
+      } else {
+        // Subsequent text messages: forward to channel members
+        // (covers any future text-based protocol messages)
+        wss.clients.forEach(function each(client) {
+          if (client !== ws && client.readyState === WebSocket.OPEN && client.channelId === ws.channelId) {
+            client.send(text);
+          }
+        });
+      }
+    }
+  });
+
+  ws.on('close', function close() {
+    console.log('disconnected');
+  });
 });
 
 // Start the server
 server.listen(PORT, () => {
-    console.log(`Server listening on port ${PORT}`);
+  console.log(`Server listening on port ${PORT}`);
 });

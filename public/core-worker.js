@@ -352,15 +352,28 @@ function generateAnswer(url, msg){
     }
 }
 
-function initWS(url, msg, onConnected){
+function initWS(url, msg, partnerSessionHash, onConnected){
     let websocket = new WebSocket(url);
 
     websocket.addEventListener("open", () => {
         logerr("CONNECTED");
-        let wsEntry = {url: url, channelId: bitcoinjs.Buffer.from(msg, 'hex'), websocket: websocket, lastAge: 0, transport: "ws"};
+        let wsEntry = {
+            url: url, 
+            channelId: bitcoinjs.Buffer.from(msg, 'hex'), 
+            websocket: websocket, 
+            lastAge: 0, 
+            transport: "ws", 
+            authenticated: false};
         websockets.push(wsEntry);
-        //set channel id
-        send(websocket, msg);
+        
+        if (partnerSessionHash) {
+            let authPayload = buildAuthPayload(partnerSessionHash);
+            let authMsg = msg + " " + authPayload;  // channelId + recipientPubKey + sig
+            send(websocket, authMsg);
+        } else {
+            // Обычный режим (например, при self-connect в constructor) — просто channelId
+            send(websocket, msg);
+        }
 
         if (onConnected) onConnected(wsEntry);
     });
@@ -372,9 +385,19 @@ function initWS(url, msg, onConnected){
 
     websocket.addEventListener("message", (e) => {
         // WebRTC signaling: обрабатываем SDP/ICE сообщения
-        if (typeof e.data === "string" && e.data.startsWith("WRTC_")) {
-            handleWebRTCSignaling(url, e.data);
+        if (typeof e.data === "string") {
+            // WebRTC signaling: обрабатываем SDP/ICE сообщения
+            if (e.data.startsWith("WRTC_")) {
+                handleWebRTCSignaling(url, e.data);
+            }
+            // Auth-сообщение от Recipient: channelId + sign(sessionHash)
+            // Длина: 66 (pubKey) + 1 (пробел) + 128 (sig) = 195 символов
+            else if (e.data.length === 195) {
+                handleAuthMessage(url, e.data);
+            }
+            // Другие текстовые сообщения — игнорируем (например, просто channelId)
         } else {
+            // Бинарные данные — это сообщения протокола (age, pubKeys, etc.)
             logerr(`RECEIVED: ${e.data}`);
             generateAnswer(url, e.data);
         }
@@ -391,7 +414,7 @@ function initWS(url, msg, onConnected){
 // ═══════════════════════════════════════════════════════════════
 
 // Соединение по WebRTC: сначала пробуем peer-to-peer, при неудаче fallback на WS
-function initWebRTC(wsUrl, wrtcUrl, channelId, onFallback, onConnected){
+function initWebRTC(wsUrl, wrtcUrl, channelId, partnerSessionHash, onFallback, onConnected){
     let peerId = wrtcUrl.replace("wrtc://", "");
     let pc = null;
     let dataChannel = null;
@@ -420,11 +443,12 @@ function initWebRTC(wsUrl, wrtcUrl, channelId, onFallback, onConnected){
             websocket: dataChannel,  // dataChannel вместо WebSocket
             lastAge: 0,
             transport: "webrtc",
-            pc: pc  // сохраняем RTCPeerConnection для очистки
+            pc: pc,  // сохраняем RTCPeerConnection для очистки
+            authenticated: false
         };
         websockets.push(wrtcEntry);
-        // Отправляем channelId
-        dataChannel.send(channelId);
+        let authMsg = buildAuthMessage(partnerSessionHash);
+        dataChannel.send(authMsg);
 
         if (onConnected) onConnected(wrtcEntry);
     };
@@ -434,9 +458,15 @@ function initWebRTC(wsUrl, wrtcUrl, channelId, onFallback, onConnected){
         // Текстовые — игнорируем (это signalling)
         if (event.data instanceof ArrayBuffer || event.data instanceof Blob) {
             generateAnswer(wsUrl, event.data);
-        } else if (typeof event.data === "string" && event.data.startsWith("WRTC_")) {
-            // Внутриканальный signalling (не должно быть, но на всякий случай)
-            handleWebRTCSignaling(wsUrl, event.data);
+        } else if (typeof event.data === "string") {
+            // WebRTC signaling
+            if (event.data.startsWith("WRTC_")) {
+                handleWebRTCSignaling(wsUrl, event.data);
+            }
+            // Auth-сообщение от Recipient: channelId + sign(sessionHash)
+            else if (event.data.length === 195) {
+                handleAuthMessage(wsUrl, event.data);
+            }
         }
     };
 
@@ -610,16 +640,74 @@ function sendTo(url, msg){
 }
 
 // connectToProvider: сначала WebRTC, при неудаче — WebSocket
-function connectToProvider(wsUrl, wrtcUrl, channelId, onConnected){
-    initWebRTC(wsUrl, wrtcUrl, channelId, function onFallback() {
+function connectToProvider(wsUrl, wrtcUrl, channelId, partnerSessionHash, onConnected){
+    initWebRTC(wsUrl, wrtcUrl, channelId, partnerSessionHash, function onFallback() {
         // WebRTC не удался — используем обычный WebSocket
         logerr("Fallback: connecting via WebSocket to " + wsUrl);
-        initWS(wsUrl, channelId, onConnected);
+        initWS(wsUrl, channelId, partnerSessionHash, onConnected);
     }, onConnected);
 }
 
 function getWSByUrl(url){
     return websockets.find(item => item.url === url);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Auth-сообщение: Recipient доказывает владение ID при сетевом подключении
+// ═══════════════════════════════════════════════════════════════
+
+// buildAuthMessage: формирует текстовое сообщение для отправки при подключении
+function buildAuthMessage(partnerSessionHash){
+    let myPubKeyHex = myKeyPair.publicKey.toString('hex');
+    let key = bitcoinjs.ECPair.fromPrivateKey(myKeyPair.privateKey);
+    let sig = key.sign(partnerSessionHash);
+    return myPubKeyHex + " " + sig.toString('hex');
+}
+
+// handleAuthMessage: вызывается на стороне Provider при получении текстового
+// сообщения от Recipient'а. Парсит channelId + sig, проверяет подпись на
+// mySessionHash, проверяет наличие ID в базе, показывает алерт.
+// Возвращает true если auth прошёл, false если нет.
+function handleAuthMessage(url, text){
+    // Формат: "<pubKey hex 66 символов> <sig hex 128 символов>"
+    // Длина: 66 + 1 + 128 = 195 символов
+    if(text.length !== 195){
+        return false;  // это не auth-сообщение
+    }
+
+    let recipientPubKey = bitcoinjs.Buffer.from(text.substring(0, 66), 'hex');
+    let sig = bitcoinjs.Buffer.from(text.substring(67), 'hex');
+
+    // Находим соединение для этого URL
+    let ws = getWSByUrl(url);
+    if(!ws){
+        return false;
+    }
+
+    // Проверяем подпись: Recipient должен был подписать НАШ sessionHash
+    if(!mySessionHash || !verifyMSG(recipientPubKey, mySessionHash, sig)){
+        // Подпись недействительна — возможен мошенник
+        ws.authenticated = false;
+        postMessage("SYNC_ALERT", {alert: 0});
+        return false;
+    }
+
+    // Подпись верна — проверяем, есть ли Recipient в нашей базе
+    findPubKey(bitcoinjs.crypto.hash160(recipientPubKey), function(res){
+        if(!res){
+            // ID не найден — новичок
+            ws.authenticated = false;
+            postMessage("SYNC_ALERT", {alert: 1});
+        }else{
+            // Всё хорошо — Recipient прошёл проверку
+            ws.authenticated = true;
+            // Обновляем channelId на реальный pubKey Recipient'а
+            ws.channelId = recipientPubKey;
+            postMessage("SYNC_ALERT", {alert: 2});
+        }
+    });
+
+    return true;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -760,7 +848,7 @@ self.addEventListener('message', event => {
                     // Соединение: сначала WebRTC, при неудаче — WebSocket
                     // age=0 отправляем ВНУТРИ callback'а установки соединения,
                     // а не по setTimeout — иначе запрос уйдёт до установки и потеряется
-                    connectToProvider(wsUrl, wrtcUrl, channelId, function onConnected(connEntry){
+                    connectToProvider(wsUrl, wrtcUrl, channelId, partnerSessionHash, function onConnected(connEntry){
                         logerr("Connection established (" + connEntry.transport + "), sending age=0 request");
                         sendTo(wsUrl, bitcoinjs.Buffer.from(new Uint8Array(1).fill(0), 0, 1));
                     });
