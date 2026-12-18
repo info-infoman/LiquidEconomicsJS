@@ -115,10 +115,20 @@
             </label>
         </div>
         <hr>
+
+        <!-- Provider: QR code + Write NFC button -->
         <div id="qrcode" class="media"></div>
-        
+
+        <!-- Provider: Write NFC button (hidden by default, shown for Provider) -->
+        <p><button type="button" class="btn btn-success btn-block" id="writeNfc" hidden>Write to NFC tag</button></p>
+
+        <!-- Recipient: Scan QR button (hidden by default, shown for Recipient) -->
+        <p><button type="button" class="btn btn-primary btn-block" id="scan" hidden>Scan partner qr-code</button></p>
+
+        <!-- Recipient: Read NFC button (hidden by default, shown for Recipient) -->
+        <p><button type="button" class="btn btn-success btn-block" id="readNfc" hidden>Read from NFC tag</button></p>
+
         <div id="alert"></div>
-        <p><button type="button" class="btn btn-primary btn-block" id="scan">Scan partner qr-code</button></p>
     
         <blockquote class="blockquote text-center">
             <footer class="blockquote-footer">Peer-to-peer network <cite title="Source Title">member activity:</cite></footer>
@@ -161,10 +171,15 @@
         limit = document.getElementById('limit'),
         maxAge = document.getElementById('maxAge'),
         ScanSwitch = document.getElementById('ScanSwitch'),
-        scanBtn = document.getElementById("scan");
+        scanBtn = document.getElementById("scan"),
+        writeNfcBtn = document.getElementById("writeNfc"),
+        readNfcBtn = document.getElementById("readNfc");
     
     let scanner = null;
-    
+    let nfcReader = null;
+
+    // NFC availability check
+    const nfcAvailable = ('NDEFReader' in navigator) && window.isSecureContext;
 
     QrScanner.hasCamera().then(hasCamera => ScanSwitch.disabled = !hasCamera);
 
@@ -197,6 +212,13 @@
         }else if(code === 4){
             alertElement.innerHTML = `<div class="alert alert-danger alert-dismissible fade show" role="alert">
                 <strong>Warning!</strong> <hr> Error scanning file. Reason: ${err}.
+                <button type="button" class="close" data-dismiss="alert" aria-label="Close">
+                    <span aria-hidden="true">&times;</span>
+                </button>
+                </div>`;
+        }else if(code === 8){
+            alertElement.innerHTML = `<div class="alert alert-danger alert-dismissible fade show" role="alert">
+                <strong>Warning!</strong> <hr> Error NFC. Reason: ${err}.
                 <button type="button" class="close" data-dismiss="alert" aria-label="Close">
                     <span aria-hidden="true">&times;</span>
                 </button>
@@ -241,19 +263,18 @@
         }
     }
 
+    // generateQrCode — только для Provider
     function generateQrCode(){
+        if (!provideBtn.checked) return;  // Recipient не показывает QR
         var typeNumber = 0,
             errorCorrectionLevel = 'L',
             qr = qrcode(typeNumber, errorCorrectionLevel);
-        qr.addData((provideBtn.checked ? providerQR.value : recipientQR.value));
+        qr.addData(providerQR.value);
         qr.make();
         let tag = qr.createImgTag();
-        //let tag = qr.createImgTag().replaceAll("/>", `class="rounded mx-auto d-block" />`);
         QrCodeContainer.innerHTML =  tag + `<div class="media-body">
             <h5 class="mt-0">- Your qr-code</h5>
-        <small>By scanning your partner's qr-code, ${(provideBtn.checked ? 
-            "you can verify whether they are a useful member of your community and eligible to use your community services." : 
-            "you spread information within your community that your partner has been useful to you and eligible to use your community services.")}</small>
+        <small>Show this QR or write to NFC tag. Recipient will scan it to connect.</small>
         </div>`;
     }
 
@@ -321,8 +342,7 @@
 
     function setScanResult(result){
         stopScaner();
-        generateQrCode(); 
-        postMessage("SYNC", {role: (provideBtn.checked ? 1 : 0), text: result.data})
+        postMessage("SYNC", {role: 0, text: result.data});
     }
 
     function stopScaner(){
@@ -357,6 +377,98 @@
          }
     }
 
+    // ═══════════════════════════════════════════════════════════════
+    // NFC: Write (Provider) и Read (Recipient)
+    // ═══════════════════════════════════════════════════════════════
+
+    // NFC Write — Provider записывает свои данные на метку
+    async function writeNFC(){
+        if (!nfcAvailable) {
+            generateAlerts(8, "NFC not available. Use QR instead.");
+            return;
+        }
+        try {
+            const ndef = new NDEFReader();
+            // write() ждёт касания метки, записывает, затем завершается
+            await ndef.write(providerQR.value);
+            postMessage("SYNC", {role: 1, text: ""});
+            generateAlerts(6, null);  // "Excellent! Data written"
+        } catch(error) {
+            if (error.name !== 'AbortError') {
+                generateAlerts(8, error);
+            }
+        }
+    }
+
+    // NFC Read — Recipient читает метку Provider'а
+    async function readNFC(){
+        if (!nfcAvailable) {
+            generateAlerts(8, "NFC not available. Use QR scanner instead.");
+            return;
+        }
+        try {
+            if (nfcReader) {
+                // Уже активно — останавливаем
+                nfcReader = null;
+                readNfcBtn.textContent = "Read from NFC tag";
+                return;
+            }
+            nfcReader = new NDEFReader();
+            await nfcReader.scan();
+            readNfcBtn.textContent = "Stop NFC reader";
+            
+            nfcReader.addEventListener("reading", ({ message }) => {
+                for (const record of message.records) {
+                    if (record.recordType === "text") {
+                        const text = record.toText();
+                        // Тот же путь, что при QR-сканировании:
+                        // Recipient (role=0) читает Provider QR
+                        stopScaner();
+                        postMessage("SYNC", {role: 0, text: text});
+                        // Останавливаем NFC после чтения
+                        nfcReader = null;
+                        readNfcBtn.textContent = "Read from NFC tag";
+                    }
+                }
+            });
+            
+            nfcReader.addEventListener("error", () => {
+                generateAlerts(8, "NFC read error");
+                nfcReader = null;
+                readNfcBtn.textContent = "Read from NFC tag";
+            });
+        } catch(error) {
+            generateAlerts(8, error);
+            nfcReader = null;
+            readNfcBtn.textContent = "Read from NFC tag";
+        }
+    }
+
+    // Переключение UI между Provider и Recipient
+    function updateUIForRole(){
+        if (provideBtn.checked){
+            // Provider: показываем QR + Write NFC, скрываем Scan + Read NFC
+            generateQrCode();
+            scanBtn.hidden = true;
+            readNfcBtn.hidden = true;
+            writeNfcBtn.hidden = !nfcAvailable;  // показываем только если NFC доступен
+            stopScaner();
+            // Останавливаем NFC reader если активен
+            if (nfcReader) {
+                nfcReader = null;
+                readNfcBtn.textContent = "Read from NFC tag";
+            }
+        } else {
+            // Recipient: показываем Scan + Read NFC, скрываем QR + Write NFC
+            QrCodeContainer.innerHTML = "";
+            scanBtn.hidden = false;
+            readNfcBtn.hidden = !nfcAvailable;  // показываем только если NFC доступен
+            writeNfcBtn.hidden = true;
+            // Запускаем QR-сканер автоматически
+            startScaner();
+        }
+    }
+
     if (!'serviceWorker' in navigator || !window.isSecureContext) {
         generateAlerts(5);
     }else{
@@ -370,31 +482,28 @@
             }else if(msg.type === "NETSTAT"){
                 buildCharts(msg.data);
             }else if(msg.type === "RECIPIENT_QR_READY"){
+                // Recipient QR не отображается — он используется только
+                // внутри воркера для формирования auth-сообщения по сети
                 recipientQR.value = msg.data.recipientQR;
-                generateQrCode();
             }
             
         });
             
         provideBtn.addEventListener('click', function(event) {
-            stopScaner();
-            generateQrCode();
+            updateUIForRole();
         });
 
         acceptBtn.addEventListener('click', function(event) {
-            startScaner();
+            updateUIForRole();
         });
 
         fileinput.addEventListener('change', e => {
             if (e.target.files.length == 0) {
-                // No file selected, ignore 
                 return;
             }
-
             const imageFile = e.target.files[0];
-            // Scan QR Code
-             QrScanner.scanImage(imageFile, { returnDetailedScanResult: true })
-            .then(result => postMessage("SYNC", {role: (provideBtn.checked ? 1 : 0), text: result.data}))
+            QrScanner.scanImage(imageFile, { returnDetailedScanResult: true })
+            .then(result => postMessage("SYNC", {role: 0, text: result.data}))
             .catch(e => generateAlerts(4, e));
         });
 
@@ -405,6 +514,9 @@
                 fileinput.click();
             }
         });
+
+        writeNfcBtn.addEventListener("click", writeNFC);
+        readNfcBtn.addEventListener("click", readNFC);
         
         togglePassword.addEventListener('click', function () {
             copyTextToClipboard(privateKey.value);           

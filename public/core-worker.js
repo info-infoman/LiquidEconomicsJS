@@ -790,6 +790,7 @@ self.addEventListener('message', event => {
     if (event.data) {
         let data = event.data.data;
         if(event.data.type === "SYNC"){
+            if(data.role === 1){
                 sendTo(defaultWsUri.url, defaultWsUri.channelId);                
             }else{
                 // ═══ role === 0: МЫ Recipient, сканируем Provider QR партнёра ═══
