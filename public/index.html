@@ -154,7 +154,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qr-scanner/1.4.2/qr-scanner.legacy.min.js" type="text/javascript"></script>
 
 <!-- Charts -->
-<script src="https://rawgit.com/nnnick/Chart.js/v1.0.2/Chart.min.js"></script>
+<script src="/Chart.min.js"></script>
 
 
 <script>
@@ -179,11 +179,12 @@
     let nfcReader = null;
 
     // NFC availability check
-    const nfcAvailable = ('NDEFReader' in navigator) && window.isSecureContext;
+    const nfcAvailable = ("NDEFReader" in window) && window.isSecureContext;
 
     QrScanner.hasCamera().then(hasCamera => ScanSwitch.disabled = !hasCamera);
 
     //func:
+
     function generateAlerts(code, err){
         let alertElement = document.getElementById('alert');
         if(code === 7){
@@ -464,8 +465,6 @@
             scanBtn.hidden = false;
             readNfcBtn.hidden = !nfcAvailable;  // показываем только если NFC доступен
             writeNfcBtn.hidden = true;
-            // Запускаем QR-сканер автоматически
-            startScaner();
         }
     }
 
