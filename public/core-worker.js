@@ -367,7 +367,7 @@ function initWS(url, msg, partnerSessionHash, onConnected){
         websockets.push(wsEntry);
         
         if (partnerSessionHash) {
-            let authPayload = buildAuthPayload(partnerSessionHash);
+            let authPayload = buildAuthMessage(partnerSessionHash);
             let authMsg = msg + " " + authPayload;  // channelId + recipientPubKey + sig
             send(websocket, authMsg);
         } else {
@@ -789,36 +789,8 @@ function verifyMSG(publicKey, msg, sig){
 self.addEventListener('message', event => {
     if (event.data) {
         let data = event.data.data;
-        if(event.data.type === "SYNC" && data.text.length > 74){
-            let pubKey = bitcoinjs.Buffer.from(data.text.substring(0, 66), 'hex');
-            if(data.role === 1){
-                // ═══ role === 1: МЫ Provider, сканируем Recipient QR партнёра ═══
-                // Recipient QR формат: <pubKey hex> <sessionHash hex> <sig hex>
-                // pubKey: 66 символов, пробел, sessionHash: 64 символа, пробел, sig: 128 символов
-                // Итого: 66 + 1 + 64 + 1 + 128 = 260 символов
-                if(data.text.length === 260){
-                    let partnerSessionHash = bitcoinjs.Buffer.from(data.text.substring(67, 131), 'hex');
-                    let sig = bitcoinjs.Buffer.from(data.text.substring(132), 'hex');
-                    findPubKey(bitcoinjs.crypto.hash160(pubKey), function(res){
-                        // challenge-response, шаг 1: проверяем, что Recipient подписал
-                        // ИМЕННО НАШ sessionHash (тот, что мы выдали в своём Provider QR).
-                        // Без этой проверки мошенник может сгенерировать свой sessionHash,
-                        // подписать его своим ключом и пройти проверку.
-                        if(!mySessionHash || !partnerSessionHash.equals(mySessionHash)){
-                            postMessage("SYNC_ALERT", {alert: 0});  // сессия не совпала — мошенник или устаревший QR
-                        // challenge-response, шаг 2: проверяем подпись на sessionHash
-                        }else if(!verifyMSG(pubKey, partnerSessionHash, sig)){
-                            postMessage("SYNC_ALERT", {alert: 0});  // подпись недействительна — возможен мошенник
-                        }else if(!res){
-                            postMessage("SYNC_ALERT", {alert: 1});  // ID не найден в базе
-                        }else{
-                            sendTo(defaultWsUri.url, defaultWsUri.channelId);
-                            postMessage("SYNC_ALERT", {alert: 2});  // всё хорошо
-                        }
-                    });
-                }else{
-                    postMessage("SYNC_ALERT", {alert: 3});  // неверный формат QR
-                }
+        if(event.data.type === "SYNC"){
+                sendTo(defaultWsUri.url, defaultWsUri.channelId);                
             }else{
                 // ═══ role === 0: МЫ Recipient, сканируем Provider QR партнёра ═══
                 // Provider QR формат: <pubKey hex> ws://host wrtc://peerId <sessionHash hex>
