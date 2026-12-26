@@ -1,11 +1,22 @@
 const express = require('express');
-const http = require('http');
+const https = require('https');
+const fs = require('fs');
 const WebSocket = require('ws');
 const path = require('path');
 
 const app = express();
-const server = http.createServer(app);
-const wss = new WebSocket.Server({ server }); // Attach WebSocket server to the same HTTP server
+let server;
+if (process.env.TLS_KEY && process.env.TLS_CERT) {
+  server = https.createServer({
+    key: fs.readFileSync(process.env.TLS_KEY),
+    cert: fs.readFileSync(process.env.TLS_CERT)
+  }, app);
+  console.log('TLS enabled (wss mode)');
+} else {
+  server = http.createServer(app);
+  console.log('Plain HTTP (ws mode)');
+}
+const wss = new WebSocket.Server({ server }); // Attach WebSocket server to the same HTTP(S) server
 
 const PORT = process.env.PORT || 3000;
 

@@ -10,7 +10,8 @@ const baseName = "appBase",
 
 var myKeyPair = {publicKey: null, privateKey: null},
     mySessionHash = null,  // challenge-response: хеш сессии для проверки подписи Recipient
-    defaultWsUri = {url: "ws://" + self.location.host, channelId: null}, 
+    wsScheme = (self.location.protocol === "https:" ? "wss://" : "ws://"),
+    defaultWsUri = {url: wsScheme + self.location.host, channelId: null}, 
     limit = 0, maxAge = 0, minDate = 0, dateNow = 0, websockets = [];
 
 // WebRTC: таймаут ожидания установки data channel (мс)
@@ -730,7 +731,7 @@ function genQRString(value){
     // Provider QR: pubKey + wsUrl + wrtcUrl + sessionHash
     // wrtc://peerId — peerId = первые 16 байт pubKey (как идентификатор для WebRTC)
     let peerId = pubKeyHex.substring(0, 32);
-    let providerQR = pubKeyHex + " ws://" + self.location.host + " wrtc://" + peerId + " " + sessionHashHex;
+    let providerQR = pubKeyHex + " " + wsScheme + self.location.host + " wrtc://" + peerId + " " + sessionHashHex;
 
     // Recipient QR генерируется НЕ заранее, а только после сканирования Provider QR —
     // потому что Recipient должен подписать sessionHash Provider'а (partnerSessionHash),
@@ -794,16 +795,22 @@ self.addEventListener('message', event => {
                 sendTo(defaultWsUri.url, defaultWsUri.channelId);                
             }else{
                 // ═══ role === 0: МЫ Recipient, сканируем Provider QR партнёра ═══
-                // Provider QR формат: <pubKey hex> ws://host wrtc://peerId <sessionHash hex>
+                // Provider QR формат: <pubKey hex> ws://host | wss://host wrtc://peerId <sessionHash hex>
+                // (схема в QR зависит от того, как развёрнут сервер Provider'а)
                 // Разделяем по пробелам
                 let parts = data.text.split(' ');
                 // parts[0] = pubKey (66 символов)
-                // parts[1] = ws://host
+                // parts[1] = ws://host или wss://host
                 // parts[2] = wrtc://peerId
                 // parts[3] = sessionHash (64 символа)
-                if(parts.length >= 4){
+                if(parts.length >= 4 && /^wss?:\/\//.test(parts[1])){
                     let partnerPubKey = bitcoinjs.Buffer.from(parts[0], 'hex');
                     let wsUrl = parts[1];
+                    // Предупреждение: QR со старым ws:// при открытии приложения по https —
+                    // браузер заблокирует такое соединение как mixed content
+                    if(wsUrl.startsWith("ws://") && self.location.protocol === "https:"){
+                        logerr("WARNING: QR содержит ws://, а страница открыта по https — соединение будет заблокировано (mixed content)");
+                    }
                     let wrtcUrl = parts[2];
                     let partnerSessionHash = bitcoinjs.Buffer.from(parts[3], 'hex');
 
