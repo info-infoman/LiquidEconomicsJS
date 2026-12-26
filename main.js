@@ -26,6 +26,9 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // WebSocket connection handling
 wss.on('connection', function connection(ws, req) {
+  ws.isAlive = true;
+  ws.on('pong', function() { ws.isAlive = true; });
+
   ws.on('message', function message(data, isBinary) {
     if (isBinary) {
       // Binary: forward to channel members (age/pubKeys/sig protocol messages)
@@ -86,6 +89,30 @@ wss.on('connection', function connection(ws, req) {
 
   ws.on('close', function close() {
     console.log('disconnected');
+  });
+});
+
+const PING_INTERVAL = 30000;
+const pingInterval = setInterval(function ping() {
+  wss.clients.forEach(function each(ws) {
+    if (ws.isAlive === false) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, PING_INTERVAL);
+
+wss.on('close', function close() {
+  clearInterval(pingInterval);
+});
+
+process.on('SIGTERM', function() {
+  console.log('SIGTERM: closing WebSocket clients and server');
+  clearInterval(pingInterval);
+  wss.clients.forEach(function each(client) {
+    client.close();
+  });
+  server.close(function() {
+    process.exit(0);
   });
 });
 

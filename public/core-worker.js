@@ -354,10 +354,12 @@ function generateAnswer(url, msg){
 }
 
 function initWS(url, msg, partnerSessionHash, onConnected){
+    let reconnectAttempts = 0;
     let websocket = new WebSocket(url);
 
     websocket.addEventListener("open", () => {
         logerr("CONNECTED");
+        reconnectAttempts = 0;
         let wsEntry = {
             url: url, 
             channelId: bitcoinjs.Buffer.from(msg, 'hex'), 
@@ -382,6 +384,14 @@ function initWS(url, msg, partnerSessionHash, onConnected){
     websocket.addEventListener("close", () => {
         logerr("DISCONNECTED");
         websockets = websockets.filter(item => item.websocket !== websocket);
+
+        // Автопереподключение с экспоненциальной задержкой: 1с, 2с, 4с ... максимум 30с
+        let delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30000);
+        reconnectAttempts++;
+        logerr("Reconnect to " + url + " in " + delay + " ms");
+        setTimeout(() => {
+            initWS(url, msg, partnerSessionHash, onConnected);
+        }, delay);
     });
 
     websocket.addEventListener("message", (e) => {
