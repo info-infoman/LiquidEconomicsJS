@@ -370,7 +370,10 @@ function initWS(url, channelIdHex, partnerSessionHash, onConnected){
     let wsEntry = getWSByUrl(url);
     if (wsEntry !== undefined){
         if (wsEntry.websocket.readyState === WebSocket.OPEN){
-            registerChannel(wsEntry.websocket, channelIdHex, partnerSessionHash);
+            // Повторный join живого соединения: регистрируем БЕЗ auth — канал уже
+            // подтверждён, а повторная пересылка auth при каждом nudge давала бы
+            // владельцу канала лишние алерты. Auth уходит один раз в open-обработчике.
+            registerChannel(wsEntry.websocket, channelIdHex, null);
             if (onConnected) onConnected(wsEntry);
         }else{
             // CONNECTING: open-обработчик выполнит отложенную регистрацию
@@ -400,10 +403,17 @@ function initWS(url, channelIdHex, partnerSessionHash, onConnected){
         logerr("CONNECTED");
         // Регистрация основного канала соединения
         registerChannel(websocket, channelIdHex, partnerSessionHash);
+        if(partnerSessionHash){
+            sendData(url, bitcoinjs.Buffer.from(channelIdHex, 'hex'), bitcoinjs.Buffer.from(new Uint8Array(1).fill(0), 0, 1));
+        }
         // Отложенные регистрации каналов
         wsEntry.pendingJoins.forEach(function(p){
             registerChannel(websocket, p.channelId, p.partnerSessionHash);
+            if(p.partnerSessionHash){
+                sendData(url, bitcoinjs.Buffer.from(p.channelId, 'hex'), bitcoinjs.Buffer.from(new Uint8Array(1).fill(0), 0, 1));
+            }
         });
+
         wsEntry.pendingJoins = [];
 
         if (onConnected) onConnected(wsEntry);
@@ -421,8 +431,8 @@ function initWS(url, channelIdHex, partnerSessionHash, onConnected){
     websocket.addEventListener("message", (e) => {
         if (typeof e.data === "string") {
             // Auth-сообщение от Recipient: recipientPubKey + sign(sessionHash)
-            // Длина: 66 (pubKey) + 1 (пробел) + 128 (sig) = 195 символов
-            if (e.data.length === 195) {
+            // 262 = "channelId recipientPubKey sign(sessionHash)"
+            if (e.data.length === 262) {
                 handleAuthMessage(url, e.data);
             }
             // Другие текстовые сообщения — игнорируем
@@ -442,6 +452,12 @@ function initWS(url, channelIdHex, partnerSessionHash, onConnected){
         logerr(`ERROR: ${e.data}`);
         websockets = websockets.filter(item => item.websocket !== websocket);
     });
+}
+
+function send(websocket, msg){
+    if (msg !== null){
+        websocket.send(msg);
+    }
 }
 
 // registerChannel: отправка по ОТКРЫТОМУ соединению регистрации канала.
@@ -492,14 +508,19 @@ function buildAuthMessage(partnerSessionHash){
 // mySessionHash, проверяет наличие ID в базе, показывает алерт.
 // Возвращает true если auth прошёл, false если нет.
 function handleAuthMessage(url, text){
-    // Формат: "<pubKey hex 66 символов> <sig hex 128 символов>"
-    // Длина: 66 + 1 + 128 = 195 символов
-    if(text.length !== 195){
+    // Формат: "<channelId hex 66 символов> <pubKey hex 66 символов> <sig hex 128 символов>"
+    // Длина: 66 + 1 + 66 + 1 + 128 = 262 символов
+    if(parts.length === 3){
+        // Фильтр по владельцу канала: со-консьюмеры этого канала тоже получают
+        // пересылку и должны молча игнорировать чужой auth, а не алертить о мошеннике
+        if(parts[0] !== myKeyPair.publicKey.toString('hex')){
+            return false;
+        }
+        recipientPubKey = bitcoinjs.Buffer.from(parts[1], 'hex');
+        sig = bitcoinjs.Buffer.from(parts[2], 'hex');
+    }else{
         return false;  // это не auth-сообщение
     }
-
-    let recipientPubKey = bitcoinjs.Buffer.from(text.substring(0, 66), 'hex');
-    let sig = bitcoinjs.Buffer.from(text.substring(67), 'hex');
 
     // Находим соединение для этого URL
     let ws = getWSByUrl(url);
@@ -509,7 +530,8 @@ function handleAuthMessage(url, text){
 
     // Проверяем подпись: Recipient должен был подписать НАШ sessionHash.
     // Результат auth хранится per-recipient (у соединения теперь много каналов).
-    if(!mySessionHash || !verifyMSG(recipientPubKey, mySessionHash, sig)){
+    let authKey = bitcoinjs.ECPair.fromPublicKey(recipientPubKey);
+    if(!mySessionHash || !authKey.verify(mySessionHash, sig)){
         // Подпись недействительна — возможен мошенник
         ws.auth[recipientPubKey.toString('hex')] = false;
         postMessage("SYNC_ALERT", {alert: 0});

@@ -58,17 +58,17 @@ wss.on('connection', function connection(ws, req) {
         }
       } else {
         // Auth-сообщение: "channelId recipientPubKey sign(sessionHash)"
-        // Добавляем канал (если его ещё нет) и пересылаем auth-payload
-        // ("recipientPubKey sign(sessionHash)") участникам канала
+        // Добавляем канал (если его ещё нет) и пересылаем сообщение ЦЕЛИКОМ
+        // участникам канала: воркер-владелец канала проверит channelId и
+        // обработает auth, со-консьюмеры молча проигнорируют чужой канал
         let channelId = text.substring(0, spaceIdx);
-        let authPayload = text.substring(spaceIdx + 1);
         if (!ws.channels.includes(channelId)) {
           ws.channels.push(channelId);
         }
         console.log(`Recipient entered channel ${channelId} with auth`);
         wss.clients.forEach(function each(client) {
           if (client !== ws && client.readyState === WebSocket.OPEN && client.channels.includes(channelId)) {
-            client.send(authPayload);
+            client.send(text);
           }
         });
       }
