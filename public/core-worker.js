@@ -582,6 +582,7 @@ self.addEventListener('message', event => {
                 // parts[2] = sessionHash (64 символа)
                 if(parts.length >= 3 && /^wss?:\/\//.test(parts[1])){
                     let partnerPubKey = bitcoinjs.Buffer.from(parts[0], 'hex');
+                    let wsUrl = parts[1];
                     // Предупреждение: QR со старым ws:// при открытии приложения по https —
                     // браузер заблокирует такое соединение как mixed content
                     if(wsUrl.startsWith("ws://") && self.location.protocol === "https:"){
