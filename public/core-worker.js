@@ -14,9 +14,6 @@ var myKeyPair = {publicKey: null, privateKey: null},
     defaultWsUri = {url: wsScheme + self.location.host, channelId: null}, 
     limit = 0, maxAge = 0, minDate = 0, dateNow = 0, websockets = [];
 
-// WebRTC: таймаут ожидания установки data channel (мс)
-var WEBRTC_TIMEOUT = 5000;
-
 constructor();
 
 // Периодическое "подёргивание" соединения: раз в NUDGE_INTERVAL мс переподтверждаем
@@ -396,7 +393,8 @@ function initWS(url, msg, partnerSessionHash, onConnected){
     });
 
     websocket.addEventListener("message", (e) => {
-        // WebRTC signaling: обрабатываем SDP/ICE сообщения
+        // Auth-сообщение от Recipient: channelId + sign(sessionHash)
+        // Длина: 66 (pubKey) + 1 (пробел) + 128 (sig) = 195 символов
         if (typeof e.data === "string") {
             if (e.data.length === 195) {
                 handleAuthMessage(url, e.data);
@@ -417,7 +415,6 @@ function initWS(url, msg, partnerSessionHash, onConnected){
 
 function send(websocket, msg){
     if (msg !== null){
-        // WebSocket и RTCDataChannel оба имеют метод send()
         websocket.send(msg);
     }
 }
@@ -495,7 +492,7 @@ function handleAuthMessage(url, text){
 }
 
 // ═══════════════════════════════════════════════════════════════
-// genQRString: генерация QR с WebRTC параметрами и sessionHash
+// genQRString: генерация QR параметрами и sessionHash
 // ═══════════════════════════════════════════════════════════════
 
 function genQRString(value){
@@ -576,24 +573,21 @@ self.addEventListener('message', event => {
                 sendTo(defaultWsUri.url, defaultWsUri.channelId);                
             }else{
                 // ═══ role === 0: МЫ Recipient, сканируем Provider QR партнёра ═══
-                // Provider QR формат: <pubKey hex> ws://host | wss://host wrtc://peerId <sessionHash hex>
+                // Provider QR формат: <pubKey hex> ws://host | wss://host <sessionHash hex>
                 // (схема в QR зависит от того, как развёрнут сервер Provider'а)
                 // Разделяем по пробелам
                 let parts = data.text.split(' ');
                 // parts[0] = pubKey (66 символов)
                 // parts[1] = ws://host или wss://host
-                // parts[2] = wrtc://peerId
-                // parts[3] = sessionHash (64 символа)
-                if(parts.length >= 4 && /^wss?:\/\//.test(parts[1])){
+                // parts[2] = sessionHash (64 символа)
+                if(parts.length >= 3 && /^wss?:\/\//.test(parts[1])){
                     let partnerPubKey = bitcoinjs.Buffer.from(parts[0], 'hex');
-                    let wsUrl = parts[1];
                     // Предупреждение: QR со старым ws:// при открытии приложения по https —
                     // браузер заблокирует такое соединение как mixed content
                     if(wsUrl.startsWith("ws://") && self.location.protocol === "https:"){
                         logerr("WARNING: QR содержит ws://, а страница открыта по https — соединение будет заблокировано (mixed content)");
                     }
-                    let wrtcUrl = parts[2];
-                    let partnerSessionHash = bitcoinjs.Buffer.from(parts[3], 'hex');
+                    let partnerSessionHash = bitcoinjs.Buffer.from(parts[parts.length - 1], 'hex');
 
                     // Добавляем pubKey Provider'а в свою базу
                     insertPubKeys([bitcoinjs.crypto.hash160(partnerPubKey)], dateNow);
@@ -606,7 +600,7 @@ self.addEventListener('message', event => {
                     let recipientQR = genRecipientQR(partnerSessionHash);
                     postMessage("RECIPIENT_QR_READY", { recipientQR: recipientQR });
 
-                    // Соединение: сначала WebRTC, при неудаче — WebSocket
+                    // Соединение по WebSocket
                     // age=0 отправляем ВНУТРИ callback'а установки соединения,
                     // а не по setTimeout — иначе запрос уйдёт до установки и потеряется
                     initWS(wsUrl, channelId, partnerSessionHash, function onConnected(){
