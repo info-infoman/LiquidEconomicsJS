@@ -41,16 +41,6 @@ wss.on('connection', function connection(ws, req) {
       // Text message
       let text = data.toString();
 
-      // WebRTC signaling: forward to channel members (WRTC_OFFER, WRTC_ANSWER, WRTC_ICE)
-      if (text.startsWith("WRTC_")) {
-        wss.clients.forEach(function each(client) {
-          if (client !== ws && client.readyState === WebSocket.OPEN && client.channelId === ws.channelId) {
-            client.send(text);
-          }
-        });
-        return;
-      }
-
       // Channel setup + auth message
       if (!ws.channelId) {
         // First text message from this client
