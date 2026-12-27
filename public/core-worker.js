@@ -23,7 +23,7 @@ constructor();
 var NUDGE_INTERVAL = 60000;
 setInterval(function(){
     if(defaultWsUri.channelId){
-        sendTo(defaultWsUri.url, defaultWsUri.channelId);
+        initWS(defaultWsUri.url, defaultWsUri.channelId);
     }
 }, NUDGE_INTERVAL);
 
@@ -239,10 +239,12 @@ function constructor(){
 
     // challenge-response: генерируем sessionHash один раз при старте воркера.
     // Живёт всё время работы воркера; Recipient должен подписать именно его.
-    let randomBytes = new Uint8Array(32);
-    crypto.getRandomValues(randomBytes);
-    mySessionHash = bitcoinjs.crypto.hash256(bitcoinjs.Buffer.from(randomBytes));
-    logerr("Session hash generated: " + mySessionHash.toString('hex').substring(0, 16) + "...");
+    if(!mySessionHash){
+        let randomBytes = new Uint8Array(32);
+        crypto.getRandomValues(randomBytes);
+        mySessionHash = bitcoinjs.crypto.hash256(bitcoinjs.Buffer.from(randomBytes));
+        logerr("Session hash generated: " + mySessionHash.toString('hex').substring(0, 16) + "...");
+    }
 
     getSettings(function(params){
         let keyPair;
@@ -279,7 +281,7 @@ function constructor(){
         getStat(function(res){
             postMessage("NETSTAT", res);
         });
-        sendTo(defaultWsUri.url, defaultWsUri.channelId);
+        initWS(defaultWsUri.url, defaultWsUri.channelId);
     });
 }
 
@@ -324,14 +326,15 @@ age(1byte) + pubKeys(array of 20byte hash - similar bitcoin adress) + sig(array 
 From consumer service:
 age(1byte)
 */
-function generateAnswer(url, msg){
+function generateAnswer(url, channel, msg){
     let ws = getWSByUrl(url);
     if(ws && msg.byteLength >= 1){
         let request = [],
             age = bitcoinjs.Buffer.from(msg, 0, 1);
         if(age[0] >= 0 && age[0] <= maxAge){
             let date = getDateIntByAge(age[0]);
-            if (ws.channelId === myKeyPair.publicKey){
+            if (channel.toString('hex') === myKeyPair.publicKey.toString('hex')){
+                // МЫ — Provider этого канала: отвечаем age + pubKeys + sig
                 request.push(age);
                 getRandomIntInclusive(date, function(offset){
                     getPubKeys(date, offset, limit, function(arr){
@@ -339,21 +342,23 @@ function generateAnswer(url, msg){
                             request.push(bitcoinjs.Buffer.from(arr[i]));
                         }
                         request.push(signMSG(request));
-                        sendTo(url, bitcoinjs.Buffer.concat(request));
+                        sendData(url, channel, bitcoinjs.Buffer.concat(request));
                     });
                 });   
             }else{
-                if(ws.lastAge === age[0] && msg.byteLength >= 85){
-                    if(verifyMSG(ws.channelId, bitcoinjs.Buffer.from(msg, 0, msg.byteLength - 64), bitcoinjs.Buffer.from(msg, msg.byteLength - 64, msg.byteLength))){
+                // МЫ — Consumer канала channel; lastAge хранится per-channel
+                let chHex = channel.toString('hex');
+                if((ws.lastAge[chHex] || 0) === age[0] && msg.byteLength >= 85){
+                    if(verifyMSG(channel, bitcoinjs.Buffer.from(msg, 0, msg.byteLength - 64), bitcoinjs.Buffer.from(msg, msg.byteLength - 64, msg.byteLength))){
                         let pubKeys = [];
                         for (let i = 0; i < limit && 1 + (i * 20) < msg.byteLength - 64; i++) {
                             pubKeys.push(bitcoinjs.Buffer.from(msg, 1 + (i * 20), 20));
                         }
                         insertPubKeys(pubKeys, date);
                         let nextAge = new Uint8Array(1);
-                        nextAge.fill(ws.lastAge + 1);
-                        ws.lastAge = nextAge[0];
-                        sendTo(url, bitcoinjs.Buffer.from(nextAge, 0, 1));  
+                        nextAge.fill((ws.lastAge[chHex] || 0) + 1);
+                        ws.lastAge[chHex] = nextAge[0];
+                        sendData(url, channel, bitcoinjs.Buffer.from(nextAge, 0, 1));  
                     }
                 }
             }
@@ -361,30 +366,51 @@ function generateAnswer(url, msg){
     }
 }
 
-function initWS(url, msg, partnerSessionHash, onConnected){
+function initWS(url, channelIdHex, partnerSessionHash, onConnected){
+    let wsEntry = getWSByUrl(url);
+    if (wsEntry !== undefined){
+        if (wsEntry.websocket.readyState === WebSocket.OPEN){
+            registerChannel(wsEntry.websocket, channelIdHex, partnerSessionHash);
+            if (onConnected) onConnected(wsEntry);
+        }else{
+            // CONNECTING: open-обработчик выполнит отложенную регистрацию
+            wsEntry.pendingJoins.push({channelId: channelIdHex, partnerSessionHash: partnerSessionHash});
+            if (onConnected) wsEntry.pendingOnConnected = onConnected;
+        }
+        return;
+    }
+
     let websocket = new WebSocket(url);
+    websocket.binaryType = "arraybuffer";  // детерминированный разбор бинарного префикса
+
+    // Регистрируем соединение в списке СРАЗУ, а не в open: параллельные вызовы
+    // не должны создать второй сокет к тому же серверу.
+    wsEntry = {
+        url: url, 
+        websocket: websocket, 
+        lastAge: {},          // курсор пагинации per-channel: lastAge[channelHex]
+        auth: {},             // результат auth per-recipient: auth[pubKeyHex]
+        transport: "ws",
+        pendingJoins: [],     // каналы, запрошенные, пока сокет открывался
+        pendingOnConnected: null
+    };
+    websockets.push(wsEntry);
 
     websocket.addEventListener("open", () => {
         logerr("CONNECTED");
-        let wsEntry = {
-            url: url, 
-            channelId: bitcoinjs.Buffer.from(msg, 'hex'), 
-            websocket: websocket, 
-            lastAge: 0, 
-            transport: "ws", 
-            authenticated: false};
-        websockets.push(wsEntry);
-        
-        if (partnerSessionHash) {
-            let authPayload = buildAuthMessage(partnerSessionHash);
-            let authMsg = msg + " " + authPayload;  // channelId + recipientPubKey + sig
-            send(websocket, authMsg);
-        } else {
-            // Обычный режим (например, при self-connect в constructor) — просто channelId
-            send(websocket, msg);
-        }
+        // Регистрация основного канала соединения
+        registerChannel(websocket, channelIdHex, partnerSessionHash);
+        // Отложенные регистрации каналов
+        wsEntry.pendingJoins.forEach(function(p){
+            registerChannel(websocket, p.channelId, p.partnerSessionHash);
+        });
+        wsEntry.pendingJoins = [];
 
         if (onConnected) onConnected(wsEntry);
+        if (wsEntry.pendingOnConnected){
+            wsEntry.pendingOnConnected(wsEntry);
+            wsEntry.pendingOnConnected = null;
+        }
     });
 
     websocket.addEventListener("close", () => {
@@ -393,17 +419,22 @@ function initWS(url, msg, partnerSessionHash, onConnected){
     });
 
     websocket.addEventListener("message", (e) => {
-        // Auth-сообщение от Recipient: channelId + sign(sessionHash)
-        // Длина: 66 (pubKey) + 1 (пробел) + 128 (sig) = 195 символов
         if (typeof e.data === "string") {
+            // Auth-сообщение от Recipient: recipientPubKey + sign(sessionHash)
+            // Длина: 66 (pubKey) + 1 (пробел) + 128 (sig) = 195 символов
             if (e.data.length === 195) {
                 handleAuthMessage(url, e.data);
             }
-            // Другие текстовые сообщения — игнорируем (например, просто channelId)
+            // Другие текстовые сообщения — игнорируем
         } else {
-            // Бинарные данные — это сообщения протокола (age, pubKeys, etc.)
-            logerr(`RECEIVED: ${e.data}`);
-            generateAnswer(url, e.data);
+            // Бинарное сообщение протокола: [33 байта channelId][payload]
+            if (e.data.byteLength > 33){
+                let raw = new Uint8Array(e.data);
+                let channel = bitcoinjs.Buffer.from(raw.buffer, raw.byteOffset, 33);
+                let payload = bitcoinjs.Buffer.from(raw.buffer, raw.byteOffset + 33, raw.byteLength - 33);
+                logerr(`RECEIVED on channel ${channel.toString('hex').substring(0, 16)}...: ${payload.byteLength} bytes`);
+                generateAnswer(url, channel, payload);
+            }
         }
     });
 
@@ -413,19 +444,30 @@ function initWS(url, msg, partnerSessionHash, onConnected){
     });
 }
 
-function send(websocket, msg){
-    if (msg !== null){
-        websocket.send(msg);
+// registerChannel: отправка по ОТКРЫТОМУ соединению регистрации канала.
+// Без partnerSessionHash — просто channelId (команда ADD, сервер дедуплицирует);
+// с partnerSessionHash — auth-сообщение "channelId recipientPubKey sign(hash)":
+// сервер добавляет канал и пересылает auth-payload владельцу канала.
+function registerChannel(websocket, channelIdHex, partnerSessionHash){
+    if (partnerSessionHash) {
+        let authPayload = buildAuthMessage(partnerSessionHash);
+        let authMsg = channelIdHex + " " + authPayload;
+        send(websocket, authMsg);
+    } else {
+        send(websocket, channelIdHex);
     }
 }
 
-// sendTo: если соединение уже есть — отправляем; если нет — устанавливаем
-function sendTo(url, msg){
+// sendData: отправка бинарного сообщения протокола на канал channel.
+// Формат провода: [33 байта channelId][payload] — сервер маршрутизирует
+// сообщение участникам канала по префиксу. Соединение должно быть открыто
+// (все места вызова выполняются в обработчиках открытого сокета).
+function sendData(url, channel, payload){
     let item = getWSByUrl(url);
-    if (item === undefined){
-        initWS(url, msg);
+    if (item && item.websocket.readyState === WebSocket.OPEN){
+        send(item.websocket, bitcoinjs.Buffer.concat([channel, payload]));
     }else{
-        send(item.websocket, msg);
+        logerr("sendData: нет открытого соединения для " + url);
     }
 }
 
@@ -465,10 +507,11 @@ function handleAuthMessage(url, text){
         return false;
     }
 
-    // Проверяем подпись: Recipient должен был подписать НАШ sessionHash
+    // Проверяем подпись: Recipient должен был подписать НАШ sessionHash.
+    // Результат auth хранится per-recipient (у соединения теперь много каналов).
     if(!mySessionHash || !verifyMSG(recipientPubKey, mySessionHash, sig)){
         // Подпись недействительна — возможен мошенник
-        ws.authenticated = false;
+        ws.auth[recipientPubKey.toString('hex')] = false;
         postMessage("SYNC_ALERT", {alert: 0});
         return false;
     }
@@ -477,13 +520,11 @@ function handleAuthMessage(url, text){
     findPubKey(bitcoinjs.crypto.hash160(recipientPubKey), function(res){
         if(!res){
             // ID не найден — новичок
-            ws.authenticated = false;
+            ws.auth[recipientPubKey.toString('hex')] = false;
             postMessage("SYNC_ALERT", {alert: 1});
         }else{
             // Всё хорошо — Recipient прошёл проверку
-            ws.authenticated = true;
-            // Обновляем channelId на реальный pubKey Recipient'а
-            ws.channelId = recipientPubKey;
+            ws.auth[recipientPubKey.toString('hex')] = true;
             postMessage("SYNC_ALERT", {alert: 2});
         }
     });
@@ -570,7 +611,7 @@ self.addEventListener('message', event => {
         let data = event.data.data;
         if(event.data.type === "SYNC"){
             if(data.role === 1){
-                sendTo(defaultWsUri.url, defaultWsUri.channelId);                
+                initWS(defaultWsUri.url, defaultWsUri.channelId);                
             }else{
                 // ═══ role === 0: МЫ Recipient, сканируем Provider QR партнёра ═══
                 // Provider QR формат: <pubKey hex> ws://host | wss://host <sessionHash hex>
@@ -601,12 +642,14 @@ self.addEventListener('message', event => {
                     let recipientQR = genRecipientQR(partnerSessionHash);
                     postMessage("RECIPIENT_QR_READY", { recipientQR: recipientQR });
 
-                    // Соединение по WebSocket
-                    // age=0 отправляем ВНУТРИ callback'а установки соединения,
-                    // а не по setTimeout — иначе запрос уйдёт до установки и потеряется
+                    // Соединение с сервером партнёра (если оно уже есть — канал
+                    // партнёра просто добавится к существующему сокету) и age=0
+                    // на канал партнёра. age=0 отправляем ВНУТРИ callback'а
+                    // установки соединения, а не по setTimeout — иначе запрос
+                    // уйдёт до установки и потеряется
                     initWS(wsUrl, channelId, partnerSessionHash, function onConnected(){
                         logerr("Connection established, sending age=0 request");
-                        sendTo(wsUrl, bitcoinjs.Buffer.from(new Uint8Array(1).fill(0), 0, 1));
+                        sendData(wsUrl, partnerPubKey, bitcoinjs.Buffer.from(new Uint8Array(1).fill(0), 0, 1));
                     });
 
                     postMessage("SYNC_ALERT", {alert: 6});

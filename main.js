@@ -27,50 +27,48 @@ app.use(express.static(path.join(__dirname, 'public')));
 // WebSocket connection handling
 wss.on('connection', function connection(ws, req) {
   ws.isAlive = true;
+  ws.channels = [];  // массив каналов клиента (hex-строки channelId)
   ws.on('pong', function() { ws.isAlive = true; });
 
   ws.on('message', function message(data, isBinary) {
     if (isBinary) {
-      // Binary: forward to channel members (age/pubKeys/sig protocol messages)
-      wss.clients.forEach(function each(client) {
-        if (client !== ws && client.readyState === WebSocket.OPEN && client.channelId === ws.channelId) {
-          client.send(data, { binary: true });
-        }
-      });
+      // Бинарные сообщения протокола (age/pubKeys/sig): первые 33 байта —
+      // channelId (pubKey канала), остальное — payload. Маршрутизация по
+      // каналу из префикса: всем участникам канала, кроме отправителя.
+      if (data.length > 33) {
+        let channelId = data.slice(0, 33).toString('hex');
+        wss.clients.forEach(function each(client) {
+          if (client !== ws && client.readyState === WebSocket.OPEN && client.channels.includes(channelId)) {
+            client.send(data, { binary: true });
+          }
+        });
+      }
     } else {
-      // Text message
+      // Текстовое сообщение
       let text = data.toString();
+      let spaceIdx = text.indexOf(' ');
 
-      // Channel setup + auth message
-      if (!ws.channelId) {
-        // First text message from this client
-        let spaceIdx = text.indexOf(' ');
-        if (spaceIdx > 0) {
-          // Auth message format: "providerPubKey recipientPubKey sign(sessionHash)"
-          // First part = channelId (Provider's pubKey) — for routing
-          // Rest = auth payload to forward to Provider
-          ws.channelId = text.substring(0, spaceIdx);
-          let authPayload = text.substring(spaceIdx + 1);
-          console.log(`Client entered channel ${ws.channelId} with auth`);
-
-          // Forward auth payload to Provider on the same channel
-          // authPayload = "recipientPubKey sign(sessionHash)" (195 chars)
-          wss.clients.forEach(function each(client) {
-            if (client !== ws && client.readyState === WebSocket.OPEN && client.channelId === ws.channelId) {
-              client.send(authPayload);
-            }
-          });
+      if (spaceIdx < 0) {
+        // ADD channel: добавить канал, если его ещё нет у этого клиента
+        if (!ws.channels.includes(text)) {
+          ws.channels.push(text);
+          console.log(`Provider entered channel ${text}`);
         } else {
-          // Simple channelId (Provider self-connect): "providerPubKey"
-          ws.channelId = text;
-          console.log(`Client entered channel ${text}`);
+          console.log(`Provider already in channel ${text}, skip`);
         }
       } else {
-        // Subsequent text messages: forward to channel members
-        // (covers any future text-based protocol messages)
+        // Auth-сообщение: "channelId recipientPubKey sign(sessionHash)"
+        // Добавляем канал (если его ещё нет) и пересылаем auth-payload
+        // ("recipientPubKey sign(sessionHash)") участникам канала
+        let channelId = text.substring(0, spaceIdx);
+        let authPayload = text.substring(spaceIdx + 1);
+        if (!ws.channels.includes(channelId)) {
+          ws.channels.push(channelId);
+        }
+        console.log(`Recipient entered channel ${channelId} with auth`);
         wss.clients.forEach(function each(client) {
-          if (client !== ws && client.readyState === WebSocket.OPEN && client.channelId === ws.channelId) {
-            client.send(text);
+          if (client !== ws && client.readyState === WebSocket.OPEN && client.channels.includes(channelId)) {
+            client.send(authPayload);
           }
         });
       }
