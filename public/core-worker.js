@@ -510,17 +510,20 @@ function buildAuthMessage(partnerSessionHash){
 function handleAuthMessage(url, text){
     // Формат: "<channelId hex 66 символов> <pubKey hex 66 символов> <sig hex 128 символов>"
     // Длина: 66 + 1 + 66 + 1 + 128 = 262 символов
-    if(parts.length === 3){
-        // Фильтр по владельцу канала: со-консьюмеры этого канала тоже получают
-        // пересылку и должны молча игнорировать чужой auth, а не алертить о мошеннике
-        if(parts[0] !== myKeyPair.publicKey.toString('hex')){
-            return false;
-        }
-        recipientPubKey = bitcoinjs.Buffer.from(parts[1], 'hex');
-        sig = bitcoinjs.Buffer.from(parts[2], 'hex');
-    }else{
+    let parts = text.split(' ');
+    let recipientPubKey, sig;
+    if(text.length !== 262 || parts.length !== 3){
         return false;  // это не auth-сообщение
     }
+    
+    // Фильтр по владельцу канала: со-консьюмеры этого канала тоже получают
+    // пересылку и должны молча игнорировать чужой auth, а не алертить о мошеннике
+    if(parts[0] !== myKeyPair.publicKey.toString('hex')){
+        return false;
+    }
+
+    recipientPubKey = bitcoinjs.Buffer.from(parts[1], 'hex');
+    sig = bitcoinjs.Buffer.from(parts[2], 'hex');
 
     // Находим соединение для этого URL
     let ws = getWSByUrl(url);
@@ -665,13 +668,11 @@ self.addEventListener('message', event => {
                     postMessage("RECIPIENT_QR_READY", { recipientQR: recipientQR });
 
                     // Соединение с сервером партнёра (если оно уже есть — канал
-                    // партнёра просто добавится к существующему сокету) и age=0
-                    // на канал партнёра. age=0 отправляем ВНУТРИ callback'а
-                    // установки соединения, а не по setTimeout — иначе запрос
-                    // уйдёт до установки и потеряется
+                    // партнёра просто добавится к существующему сокету).
+                    // age=0 отправляет сам open-обработчик initWS для каждого
+                    // канала с partnerSessionHash — строго после auth-регистрации.
                     initWS(wsUrl, channelId, partnerSessionHash, function onConnected(){
-                        logerr("Connection established, sending age=0 request");
-                        sendData(wsUrl, partnerPubKey, bitcoinjs.Buffer.from(new Uint8Array(1).fill(0), 0, 1));
+                        logerr("Connection established");
                     });
 
                     postMessage("SYNC_ALERT", {alert: 6});
