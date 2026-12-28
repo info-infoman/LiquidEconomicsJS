@@ -166,29 +166,52 @@ function getPubKeys(date, offset, limit, f){
 }
 
 function insertPubKeys(pubKeys, date){
-    connectDB(function(db){
-        let count = 0;
+    const CHUNK = 1000;
+    let start = 0;
+
+    function insertChunk(db){
+        const chunk = pubKeys.slice(start, start + CHUNK);
+        start += chunk.length;
+        if(chunk.length === 0){
+            return;
+        }
+        let inserted = 0, skipped = 0;
         const tx = db.transaction([objectStores.main], "readwrite");
-        tx.onerror = logerr;
-        pubKeys.forEach(pubKey => {
-            let request = tx.objectStore(objectStores.main).openCursor(pubKey);
-            request.onerror = logerr;
+        tx.onabort = function(){
+            logerr("insertPubKeys: пачка транзакция прервана, вставлено " + inserted + ", пропущено " + skipped);
+        };
+        chunk.forEach(pubKey => {
+            const request = tx.objectStore(objectStores.main).openCursor(pubKey);
+            request.onerror = function(event){
+                event.preventDefault();
+                event.stopPropagation();
+                skipped++;
+            };
             request.onsuccess = (event) => {
                 const cursor = event.target.result;
                 if (!cursor || cursor.value.date < date) {
                     let request = tx.objectStore(objectStores.main).put({ "pubKey": pubKey, "date": date });
-                    request.onerror = logerr;
+                    request.onerror = function(event){
+                        event.preventDefault();
+                        event.stopPropagation();
+                        skipped++;
+                    };
                     request.onsuccess = () => {
-                        count++;
+                        inserted++;
                     };
                 }
             };
         })
         tx.oncomplete = function(event) {
-            if(count > 0){
-                updateCount(db, date, count);
+            if(inserted > 0){
+                updateCount(db, date, inserted);
             }
+            insertChunk(db);
         }
+    }
+
+    connectDB(function(db){
+        insertChunk(db);
     });
 }
 
