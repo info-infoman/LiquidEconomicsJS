@@ -276,7 +276,7 @@ function constructor(){
         minDate = getDateIntByAge(maxAge);
         defaultWsUri.channelId = myKeyPair.publicKey.toString('hex');
         
-        //test_load();
+        test_load();
         deleteOldKeys();
         getStat(function(res){
             postMessage("NETSTAT", res);
@@ -515,7 +515,7 @@ function handleAuthMessage(url, text){
     if(text.length !== 262 || parts.length !== 3){
         return false;  // это не auth-сообщение
     }
-    
+
     // Фильтр по владельцу канала: со-консьюмеры этого канала тоже получают
     // пересылку и должны молча игнорировать чужой auth, а не алертить о мошеннике
     if(parts[0] !== myKeyPair.publicKey.toString('hex')){
