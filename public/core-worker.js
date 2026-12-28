@@ -299,7 +299,7 @@ function constructor(){
         minDate = getDateIntByAge(maxAge);
         defaultWsUri.channelId = myKeyPair.publicKey.toString('hex');
         
-        test_load();
+        //test_load();
         deleteOldKeys();
         getStat(function(res){
             postMessage("NETSTAT", res);
@@ -353,7 +353,7 @@ function generateAnswer(url, channel, msg){
     let ws = getWSByUrl(url);
     if(ws && msg.byteLength >= 1){
         let request = [],
-            age = bitcoinjs.Buffer.from(msg, 0, 1);
+            age = msg.slice(0, 1);
         if(age[0] >= 0 && age[0] <= maxAge){
             let date = getDateIntByAge(age[0]);
             if (channel.toString('hex') === myKeyPair.publicKey.toString('hex')){
@@ -362,7 +362,7 @@ function generateAnswer(url, channel, msg){
                 getRandomIntInclusive(date, function(offset){
                     getPubKeys(date, offset, limit, function(arr){
                         for (let i = 0; i < arr.length; i++) {
-                            request.push(bitcoinjs.Buffer.from(arr[i]));
+                            request.push(bitcoinjs.Buffer.from(arr[i].pubKey));
                         }
                         request.push(signMSG(request));
                         sendData(url, channel, bitcoinjs.Buffer.concat(request));
@@ -372,10 +372,10 @@ function generateAnswer(url, channel, msg){
                 // МЫ — Consumer канала channel; lastAge хранится per-channel
                 let chHex = channel.toString('hex');
                 if((ws.lastAge[chHex] || 0) === age[0] && msg.byteLength >= 85){
-                    if(verifyMSG(channel, bitcoinjs.Buffer.from(msg, 0, msg.byteLength - 64), bitcoinjs.Buffer.from(msg, msg.byteLength - 64, msg.byteLength))){
+                    if(verifyMSG(channel, msg.slice(0, msg.byteLength - 64), msg.slice(msg.byteLength - 64))){
                         let pubKeys = [];
                         for (let i = 0; i < limit && 1 + (i * 20) < msg.byteLength - 64; i++) {
-                            pubKeys.push(bitcoinjs.Buffer.from(msg, 1 + (i * 20), 20));
+                            pubKeys.push(msg.slice(1 + (i * 20), 1 + (i * 20) + 20));
                         }
                         insertPubKeys(pubKeys, date);
                         let nextAge = new Uint8Array(1);
@@ -396,7 +396,10 @@ function initWS(url, channelIdHex, partnerSessionHash, onConnected){
             // Повторный join живого соединения: регистрируем БЕЗ auth — канал уже
             // подтверждён, а повторная пересылка auth при каждом nudge давала бы
             // владельцу канала лишние алерты. Auth уходит один раз в open-обработчике.
-            registerChannel(wsEntry.websocket, channelIdHex, null);
+            registerChannel(wsEntry.websocket, channelIdHex, partnerSessionHash);
+            if (partnerSessionHash){
+                sendData(url, bitcoinjs.Buffer.from(channelIdHex, 'hex'), bitcoinjs.Buffer.from(new Uint8Array(1).fill(0), 0, 1));
+            }
             if (onConnected) onConnected(wsEntry);
         }else{
             // CONNECTING: open-обработчик выполнит отложенную регистрацию
@@ -648,7 +651,7 @@ function signMSG(msg){
 }
 
 function verifyMSG(publicKey, msg, sig){
-    let hashMSG = bitcoinjs.crypto.hash256(msg);
+    let hashMSG = bitcoinjs.crypto.hash256(bitcoinjs.Buffer.concat(Array.isArray(msg) ? msg : [msg]));
     let key = bitcoinjs.ECPair.fromPublicKey(publicKey);
     return key.verify(hashMSG, sig);
 }
@@ -705,6 +708,8 @@ self.addEventListener('message', event => {
             }
         }else if(event.data.type === "INIT"){
             updateSettings(event.data.data);
+        }else if(event.data.type === "TEST_LOAD"){
+            test_load();
         }
     }
 });
