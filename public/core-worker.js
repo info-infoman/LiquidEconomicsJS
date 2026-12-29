@@ -686,6 +686,8 @@ self.addEventListener('message', event => {
                     insertPubKeys([bitcoinjs.crypto.hash160(partnerPubKey)], dateNow);
 
                     let channelId = partnerPubKey.toString('hex');
+                    let wsItem = getWSByUrl(wsUrl);
+                    if (wsItem) { wsItem.lastAge[channelId] = 0; }
 
                     // challenge-response: генерируем Recipient QR с подписью на
                     // sessionHash Provider'а (partnerSessionHash). Это ответ на challenge.
