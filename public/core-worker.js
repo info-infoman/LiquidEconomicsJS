@@ -645,7 +645,7 @@ function getDateIntByAge(age){
 }
 
 function signMSG(msg){
-    let hashMSG = bitcoinjs.crypto.hash256(msg); 
+    let hashMSG = bitcoinjs.crypto.hash256(bitcoinjs.Buffer.concat(Array.isArray(msg) ? msg : [msg])); 
     let key = bitcoinjs.ECPair.fromPrivateKey(myKeyPair.privateKey);
     return key.sign(hashMSG);
 }
